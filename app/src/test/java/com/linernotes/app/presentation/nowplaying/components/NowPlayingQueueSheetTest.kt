@@ -116,7 +116,7 @@ class NowPlayingQueueSheetTest {
         assertEquals("孤独のあかつき", formatQueueDisplayText("孤独のあかつき", isTraditional = true))
         assertEquals("사랑", formatQueueDisplayText("사랑", isTraditional = true))
         assertEquals("国語", formatQueueDisplayText("国語", isTraditional = true, skipConversion = true))
-        assertEquals("周杰倫", formatQueueDisplayText("周杰伦", isTraditional = true, skipConversion = false))
+        assertEquals("周傑倫", formatQueueDisplayText("周杰伦", isTraditional = true, skipConversion = false))
         assertEquals("周杰伦", formatQueueDisplayText("周杰伦", isTraditional = false, skipConversion = false))
     }
 }
