@@ -6,9 +6,14 @@ import com.linernotes.app.data.local.entity.TrackEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.LinkedHashMap
 
 data class OnlineAlbumInfo(
     val collectionId: Long,
@@ -30,6 +35,45 @@ object MetadataService {
         "Referer" to "https://music.163.com/",
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
     )
+
+    private const val COVER_CACHE_MAX_SIZE = 120
+    private const val COVER_MISS_TTL_MS = 5 * 60_000L
+
+    private data class CoverCacheEntry(
+        val url: String?,
+        val timestampMs: Long
+    )
+
+    private val trackCoverCache: MutableMap<String, CoverCacheEntry> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, CoverCacheEntry>(COVER_CACHE_MAX_SIZE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CoverCacheEntry>?): Boolean =
+                size > COVER_CACHE_MAX_SIZE
+        }
+    )
+
+    private val queueCoverSemaphore = Semaphore(3)
+
+    private fun buildCoverCacheKey(title: String, artist: String): String =
+        "${artist.trim().lowercase()}|${title.trim().lowercase()}"
+
+    fun getCachedTrackCover(title: String, artist: String): String? {
+        if (title.isBlank()) return null
+        val entry = synchronized(trackCoverCache) { trackCoverCache[buildCoverCacheKey(title, artist)] }
+        return entry?.url?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun fetchQueueTrackCover(title: String, artist: String): String? {
+        if (title.isBlank()) return null
+        val key = buildCoverCacheKey(title, artist)
+        val cached = synchronized(trackCoverCache) { trackCoverCache[key] }
+        if (cached != null) {
+            if (!cached.url.isNullOrBlank()) return cached.url
+            if (System.currentTimeMillis() - cached.timestampMs < COVER_MISS_TTL_MS) return null
+        }
+        return queueCoverSemaphore.withPermit {
+            fetchTrackCover(title, artist)
+        }
+    }
 
     /**
      * 并发从网易云音乐与 Apple Music / iTunes 检索专辑候选列表
@@ -111,13 +155,19 @@ object MetadataService {
      */
     suspend fun fetchTrackCover(title: String, artist: String): String? = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext null
+        val cacheKey = buildCoverCacheKey(title, artist)
+        val cached = synchronized(trackCoverCache) { trackCoverCache[cacheKey] }
+        if (cached != null) {
+            if (!cached.url.isNullOrBlank()) return@withContext cached.url
+            if (System.currentTimeMillis() - cached.timestampMs < COVER_MISS_TTL_MS) return@withContext null
+        }
         val queries = LyricSearchCleaner.buildSearchQueries(title, artist)
 
         for (q in queries) {
             try {
                 val encoded = URLEncoder.encode(q, "UTF-8")
                 val itunesUrl = "https://itunes.apple.com/search?term=$encoded&entity=song&limit=5"
-                val jsonStr = LinerNotesHttpClient.get(itunesUrl, HEADERS)
+                val jsonStr = LinerNotesHttpClient.getAsync(itunesUrl, HEADERS)
                 if (!jsonStr.isNullOrBlank()) {
                     val root = JSONObject(jsonStr)
                     val results = root.optJSONArray("results")
@@ -135,10 +185,15 @@ object MetadataService {
                         }
                         val matchedCover = selectBestItunesCover(candidates, title, artist)
                         if (!matchedCover.isNullOrBlank()) {
+                            synchronized(trackCoverCache) {
+                                trackCoverCache[cacheKey] = CoverCacheEntry(matchedCover, System.currentTimeMillis())
+                            }
                             return@withContext matchedCover
                         }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // 继续尝试下一个候选词
             }
@@ -150,8 +205,10 @@ object MetadataService {
             .map { LyricSearchCleaner.normalizeForMatching(it) }
             .filter { it.isNotBlank() }
         for (q in queries) {
+            this@withContext.ensureActive()
             try {
                 val albums = searchAlbums(q)
+                this@withContext.ensureActive()
                 val matchedAlbum = albums.firstOrNull { album ->
                     if (album.coverUrl.isBlank()) return@firstOrNull false
                     if (targetArtists.isEmpty()) return@firstOrNull true
@@ -161,13 +218,22 @@ object MetadataService {
                     }
                 }
                 if (matchedAlbum != null) {
+                    synchronized(trackCoverCache) {
+                        trackCoverCache[cacheKey] = CoverCacheEntry(matchedAlbum.coverUrl, System.currentTimeMillis())
+                    }
                     return@withContext matchedAlbum.coverUrl
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // ignore
             }
         }
 
+        this@withContext.ensureActive()
+        synchronized(trackCoverCache) {
+            trackCoverCache[cacheKey] = CoverCacheEntry(null, System.currentTimeMillis())
+        }
         null
     }
 

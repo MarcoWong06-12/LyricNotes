@@ -19,37 +19,87 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.linernotes.app.core.i18n.LocalStrings
 import com.linernotes.app.core.playback.QueueTrackItem
 import com.linernotes.app.core.playback.TrackPlaybackState
+import com.linernotes.app.core.util.ChineseConverter
 import com.linernotes.app.core.util.SpotifyLauncher
+import com.linernotes.app.data.remote.MetadataService
 import com.linernotes.app.presentation.common.*
 import com.linernotes.app.presentation.common.bouncyIconClickable
 import com.linernotes.app.presentation.common.bouncyItemClickable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val QUEUE_KANA_REGEX = Regex("""[\u3040-\u30ff]""")
+private val QUEUE_HANGUL_REGEX = Regex("""[\uac00-\ud7af]""")
+
+internal fun containsJapaneseOrKoreanScript(text: String): Boolean =
+    QUEUE_KANA_REGEX.containsMatchIn(text) || QUEUE_HANGUL_REGEX.containsMatchIn(text)
+
+internal fun formatQueueDisplayText(
+    text: String,
+    isTraditional: Boolean,
+    skipConversion: Boolean = false
+): String {
+    if (!isTraditional || skipConversion || text.isBlank() || containsJapaneseOrKoreanScript(text)) {
+        return text
+    }
+    return ChineseConverter.toTraditional(text)
+}
+
+internal fun filterUpcomingQueueItems(
+    queueItems: List<QueueTrackItem>,
+    currentTitle: String,
+    currentArtist: String,
+    currentTrackId: String? = null
+): List<QueueTrackItem> {
+    if (queueItems.isEmpty()) return queueItems
+    val first = queueItems.first()
+    val normCurrentTitle = currentTitle.trim().lowercase()
+    val normCurrentArtist = currentArtist.trim().lowercase()
+    val matchesId = !currentTrackId.isNullOrBlank() &&
+        ((!first.mediaId.isNullOrBlank() && first.mediaId == currentTrackId) ||
+            (first.id != -1L && first.id.toString() == currentTrackId))
+    val matchesTitle = normCurrentTitle.isNotEmpty() && first.title.trim().lowercase() == normCurrentTitle
+    val matchesArtist = normCurrentArtist.isEmpty() ||
+        first.artist.isBlank() ||
+        first.artist.trim().lowercase() == normCurrentArtist
+    return if (matchesId || (matchesTitle && matchesArtist)) {
+        queueItems.drop(1)
+    } else {
+        queueItems
+    }
+}
+
 /**
- * 待播队列 (Queue) 半屏抽屉 (流体物理弹簧动效与沉浸深色规范)
- * 1. 顶部：72% 黄金半屏高度限制，顶部露出现正播放专辑封面与暗光视差
- * 2. 标头：Queue + Playing {Artist} + 完成 药丸按钮
- * 3. 正在播放：纯净流体行，无臃肿外框，带动态跳动绿色均衡器声波 (Equalizer Wave)
- * 4. 待播队列：紧凑列表行，带 Explicit 徽章与三条杠拖拽手柄图标 (Drag Handle)
- * 5. 底栏：4 键专属沉浸播控坞 (Mix、Shuffle、Repeat、Timer 定时睡眠)
+ * 待播队列 (Queue) 底部抽屉
+ * 1. 贴底弹出（竖屏约 70% 屏高，横屏约 84% 屏高），顶部露出当前播放背景与圆角拖动手柄
+ * 2. 标头：Queue + Playing {Artist} + Done 药丸按钮
+ * 3. 正在播放：带动态均衡器声波与播放/暂停按钮
+ * 4. 待播队列：自动剔除队首与当前曲目重复项，支持点击切歌、边缘柔和渐隐与异步高清封面回填
+ * 5. 底栏：3 键控制坞（Shuffle、Repeat、Sleep Timer）
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,7 +120,6 @@ fun NowPlayingQueueSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = rememberCoroutineScope()
     val strings = LocalStrings.current
-    fun tr(str: String): String = if (isTraditional) com.linernotes.app.core.util.ChineseConverter.toTraditional(str) else str
     val dismissWithAnimation: () -> Unit = {
         coroutineScope.launch { sheetState.hide() }.invokeOnCompletion {
             if (!sheetState.isVisible) onDismiss()
@@ -85,7 +134,34 @@ fun NowPlayingQueueSheet(
         if (!isTimerActive) selectedTimerPresetMinutes = 0
     }
     val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
     val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val maxAvailableHeight = (configuration.screenHeightDp - 48).dp.coerceAtLeast(240.dp)
+    val sheetHeight = (configuration.screenHeightDp * if (isLandscape) 0.84f else 0.70f).dp
+        .coerceIn(240.dp, maxAvailableHeight)
+    val bottomFadeHeightPx = with(density) { 28.dp.toPx() }
+    val bottomFadeBrush = remember(bottomFadeHeightPx) {
+        Brush.verticalGradient(
+            0f to Color.White,
+            1f to Color.Transparent,
+            startY = 0f,
+            endY = bottomFadeHeightPx
+        )
+    }
+
+    val upcomingQueue = remember(trackState.queueItems, trackState.title, trackState.artist, trackState.trackId) {
+        filterUpcomingQueueItems(
+            queueItems = trackState.queueItems,
+            currentTitle = trackState.title,
+            currentArtist = trackState.artist,
+            currentTrackId = trackState.trackId
+        )
+    }
+    val isCurrentTrackJapaneseOrKorean = remember(trackState.title, trackState.artist, trackState.album) {
+        containsJapaneseOrKoreanScript(trackState.title) ||
+            containsJapaneseOrKoreanScript(trackState.artist) ||
+            containsJapaneseOrKoreanScript(trackState.album)
+    }
 
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val isPureAmoled = isDark && isAmoledMode
@@ -102,9 +178,10 @@ fun NowPlayingQueueSheet(
     val buttonBg = when {
         isPureAmoled -> Color(0xFF1C1C1F)
         isDark -> Color(0xFF242424)
-        else -> MaterialTheme.colorScheme.surfaceVariant
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
     }
     val borderSubtle = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
+    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.07f)
     val handleColor = if (isDark) Color.White.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.20f)
     val textPrimary = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
     val textSecondary = if (isDark) Color.White.copy(alpha = 0.60f) else MaterialTheme.colorScheme.onSurfaceVariant
@@ -126,16 +203,15 @@ fun NowPlayingQueueSheet(
             ) {
                 Box(modifier = Modifier.size(width = 38.dp, height = 4.dp))
             }
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .fillMaxHeight(if (isLandscape) 0.88f else 0.72f) // 竖屏严格半屏露出顶部封面，横屏自适应扩容
+        }
     ) {
         LockWindowRefreshRateEffect()
 
+        // 将高度约束放在内部 Column 上，确保 ModalBottomSheet 正确贴底弹出并露出顶部背景
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .height(sheetHeight)
                 .navigationBarsPadding()
         ) {
             // 1. 顶部标题栏 (队列名 / 歌手 / 完成)
@@ -155,10 +231,13 @@ fun NowPlayingQueueSheet(
                         fontFamily = FontFamily.SansSerif,
                         letterSpacing = (-0.3).sp
                     )
-                    Spacer(modifier = Modifier.height(1.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = if (trackState.artist.isNotBlank()) {
-                            String.format(strings.queuePlayingArtist, tr(trackState.artist))
+                            String.format(
+                                strings.queuePlayingArtist,
+                                formatQueueDisplayText(trackState.artist, isTraditional, isCurrentTrackJapaneseOrKorean)
+                            )
                         } else {
                             strings.queueTitle
                         },
@@ -171,9 +250,9 @@ fun NowPlayingQueueSheet(
                 }
 
                 Surface(
-                    color = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.06f),
+                    color = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.055f),
                     shape = CircleShape,
-                    border = BorderStroke(0.5.dp, if (isDark) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.10f)),
+                    border = BorderStroke(0.5.dp, if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.08f)),
                     modifier = Modifier.bouncyClickable(
                         pressedScale = 0.92f,
                         onClick = dismissWithAnimation
@@ -185,12 +264,12 @@ fun NowPlayingQueueSheet(
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = FontFamily.SansSerif,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.5.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // 2. 正在播放 标题
             Text(
@@ -207,44 +286,86 @@ fun NowPlayingQueueSheet(
                 trackState = trackState,
                 isDark = isDark,
                 isTraditional = isTraditional,
+                skipConversion = isCurrentTrackJapaneseOrKorean,
                 spotifyGreen = spotifyGreen,
                 textPrimary = textPrimary,
                 textSecondary = textSecondary,
                 onPlayPause = onPlayPause
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 3. 接下来播放 标题
-            Text(
-                text = strings.nextInQueue,
-                color = textSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.SansSerif,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = dividerColor,
+                modifier = Modifier.padding(horizontal = 20.dp)
             )
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // 4. 队列列表 (权重 1f 弹性填充，保证顶部与底部控制坞恒定吸附)
+            // 3. 接下来播放 标题（含待播曲目数）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = strings.nextInQueue,
+                    color = textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.SansSerif
+                )
+                if (upcomingQueue.isNotEmpty()) {
+                    Text(
+                        text = upcomingQueue.size.toString(),
+                        color = textSecondary.copy(alpha = 0.72f),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.SansSerif
+                    )
+                }
+            }
+
+            // 4. 队列列表 (权重 1f 弹性填充 + 底部边缘柔和 alpha 渐隐)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                if (trackState.queueItems.isNotEmpty()) {
+                if (upcomingQueue.isNotEmpty()) {
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                compositingStrategy = CompositingStrategy.Offscreen
+                            }
+                            .drawWithContent {
+                                drawContent()
+                                if (size.height > bottomFadeHeightPx) {
+                                    translate(top = size.height - bottomFadeHeightPx) {
+                                        drawRect(
+                                            brush = bottomFadeBrush,
+                                            size = Size(size.width, bottomFadeHeightPx),
+                                            blendMode = BlendMode.DstIn
+                                        )
+                                    }
+                                }
+                            },
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         itemsIndexed(
-                            items = trackState.queueItems,
-                            key = { idx, item -> "${idx}_${item.id}_${item.title}" }
+                            items = upcomingQueue,
+                            key = { idx, item -> "${idx}_${item.id}_${item.title}_${item.artist}" }
                         ) { _, item ->
                             SpotifyQueueItemRow(
                                 item = item,
                                 isDark = isDark,
                                 isTraditional = isTraditional,
+                                sameArtistAsCurrentJaKo = isCurrentTrackJapaneseOrKorean &&
+                                    trackState.artist.isNotBlank() &&
+                                    item.artist.equals(trackState.artist, ignoreCase = true),
                                 textPrimary = textPrimary,
                                 textSecondary = textSecondary,
                                 onClick = { onSkipToQueueItem(item) }
@@ -321,14 +442,13 @@ fun NowPlayingQueueSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
 
             // 5. 底部 3 键播控坞
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -467,14 +587,24 @@ private fun NowPlayingTrackRow(
     trackState: TrackPlaybackState,
     isDark: Boolean,
     isTraditional: Boolean = false,
+    skipConversion: Boolean = false,
     spotifyGreen: Color,
     textPrimary: Color,
     textSecondary: Color,
     onPlayPause: () -> Unit
 ) {
     val strings = LocalStrings.current
-    fun tr(str: String): String = if (isTraditional) com.linernotes.app.core.util.ChineseConverter.toTraditional(str) else str
     val borderTint = if (isDark) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.10f)
+    val displayTitle = if (trackState.hasValidTrack) {
+        formatQueueDisplayText(trackState.title, isTraditional, skipConversion)
+    } else {
+        strings.appName
+    }
+    val displayArtist = if (trackState.hasValidTrack) {
+        formatQueueDisplayText(trackState.artist, isTraditional, skipConversion)
+    } else {
+        strings.waitingForPlaybackShort
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -522,7 +652,7 @@ private fun NowPlayingTrackRow(
                     PlayingEqualizerWave(color = spotifyGreen)
                 }
                 Text(
-                    text = if (trackState.hasValidTrack) tr(trackState.title) else strings.appName,
+                    text = displayTitle,
                     color = spotifyGreen,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -537,7 +667,7 @@ private fun NowPlayingTrackRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = if (trackState.hasValidTrack) tr(trackState.artist) else strings.waitingForPlaybackShort,
+                    text = displayArtist,
                     color = textSecondary,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.SansSerif,
@@ -551,7 +681,7 @@ private fun NowPlayingTrackRow(
             color = if (isDark) Color.White else Color(0xFF19191C),
             shape = CircleShape,
             modifier = Modifier
-                .size(36.dp)
+                .size(38.dp)
                 .bouncyIconClickable(
                     pressedScale = 0.88f,
                     onClick = onPlayPause
@@ -570,28 +700,58 @@ private fun NowPlayingTrackRow(
 }
 
 /**
- * 待播项行
+ * 待播项行（自动回填 iTunes 高清封面替换低清系统缩略图）
  */
 @Composable
 private fun SpotifyQueueItemRow(
     item: QueueTrackItem,
     isDark: Boolean,
     isTraditional: Boolean = false,
+    sameArtistAsCurrentJaKo: Boolean = false,
     textPrimary: Color,
     textSecondary: Color,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val strings = LocalStrings.current
-    fun tr(str: String): String = if (isTraditional) com.linernotes.app.core.util.ChineseConverter.toTraditional(str) else str
     val borderTint = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f)
+    val needsHdCover = remember(item.coverUri) {
+        item.coverUri.isNullOrBlank() || item.coverUri.startsWith("/")
+    }
+    var hdCoverUrl by remember(item.title, item.artist) {
+        mutableStateOf(
+            if (needsHdCover) MetadataService.getCachedTrackCover(item.title, item.artist) else null
+        )
+    }
+    LaunchedEffect(item.title, item.artist, needsHdCover) {
+        if (needsHdCover && hdCoverUrl.isNullOrBlank() && item.title.isNotBlank()) {
+            hdCoverUrl = MetadataService.fetchQueueTrackCover(item.title, item.artist)
+        }
+    }
+    val effectiveCoverUri = if (needsHdCover) {
+        hdCoverUrl?.takeIf { it.isNotBlank() } ?: item.coverUri
+    } else {
+        item.coverUri
+    }
+
+    val skipItemConversion = remember(item.title, item.artist, item.album, sameArtistAsCurrentJaKo) {
+        sameArtistAsCurrentJaKo ||
+            containsJapaneseOrKoreanScript(item.title) ||
+            containsJapaneseOrKoreanScript(item.artist) ||
+            containsJapaneseOrKoreanScript(item.album)
+    }
     val displayTitle = if (item.title.isNotBlank()) {
-        tr(item.title)
+        formatQueueDisplayText(item.title, isTraditional, skipItemConversion)
     } else if (item.album.isNotBlank() && item.album != item.artist) {
-        tr(item.album)
+        formatQueueDisplayText(item.album, isTraditional, skipItemConversion)
     } else {
         strings.unknownTrack
     }
-    val displayArtist = if (item.artist.isNotBlank()) tr(item.artist) else tr(item.album).ifBlank { strings.unknownArtist }
+    val displayArtist = if (item.artist.isNotBlank()) {
+        formatQueueDisplayText(item.artist, isTraditional, skipItemConversion)
+    } else {
+        formatQueueDisplayText(item.album, isTraditional, skipItemConversion).ifBlank { strings.unknownArtist }
+    }
 
     Row(
         modifier = Modifier
@@ -601,13 +761,19 @@ private fun SpotifyQueueItemRow(
                 pressedScale = 0.98f,
                 onClick = onClick
             )
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!item.coverUri.isNullOrBlank()) {
+        if (!effectiveCoverUri.isNullOrBlank()) {
+            val imageRequest = remember(context, effectiveCoverUri) {
+                ImageRequest.Builder(context)
+                    .data(effectiveCoverUri)
+                    .crossfade(true)
+                    .build()
+            }
             AsyncImage(
-                model = item.coverUri,
+                model = imageRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -647,63 +813,13 @@ private fun SpotifyQueueItemRow(
                 overflow = TextOverflow.Ellipsis
             )
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Text(
-                    text = displayArtist,
-                    color = textSecondary,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        DragHandleBars(
-            color = if (isDark) Color.White.copy(alpha = 0.45f) else Color.Black.copy(alpha = 0.35f),
-            modifier = Modifier.padding(end = 4.dp)
-        )
-    }
-}
-
-/**
- * 3 条杠拖拽排序手柄图标
- */
-@Composable
-private fun DragHandleBars(
-    modifier: Modifier = Modifier,
-    color: Color = Color.White.copy(alpha = 0.45f)
-) {
-    Column(
-        modifier = modifier.width(18.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        Box(modifier = Modifier.fillMaxWidth().height(1.8.dp).clip(RoundedCornerShape(1.dp)).background(color))
-        Box(modifier = Modifier.fillMaxWidth().height(1.8.dp).clip(RoundedCornerShape(1.dp)).background(color))
-        Box(modifier = Modifier.fillMaxWidth().height(1.8.dp).clip(RoundedCornerShape(1.dp)).background(color))
-    }
-}
-
-/**
- * Explicit 徽章
- */
-@Composable
-private fun ExplicitBadge(isDark: Boolean = true) {
-    Surface(
-        color = if (isDark) Color.White.copy(alpha = 0.55f) else Color.Black.copy(alpha = 0.45f),
-        shape = RoundedCornerShape(2.dp),
-        modifier = Modifier.size(width = 12.dp, height = 12.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
             Text(
-                text = "E",
-                color = if (isDark) Color.Black else Color.White,
-                fontSize = 8.5.sp,
-                fontWeight = FontWeight.Black,
-                lineHeight = 8.5.sp
+                text = displayArtist,
+                color = textSecondary,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.SansSerif,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -795,23 +911,29 @@ private fun SpotifyDockButton(
         label = "dockBtnContent"
     )
     val containerBg by animateColorAsState(
-        targetValue = if (isActive) spotifyGreen.copy(alpha = 0.16f) else buttonBg,
+        targetValue = if (isActive) spotifyGreen.copy(alpha = if (isDark) 0.16f else 0.12f) else buttonBg,
         animationSpec = spring(stiffness = 500f),
         label = "dockBtnBg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (isActive) spotifyGreen.copy(alpha = 0.50f) else if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f),
+        targetValue = if (isActive) {
+            spotifyGreen.copy(alpha = if (isDark) 0.42f else 0.28f)
+        } else if (isDark) {
+            Color.White.copy(alpha = 0.10f)
+        } else {
+            Color.Black.copy(alpha = 0.06f)
+        },
         animationSpec = spring(stiffness = 500f),
         label = "dockBtnBorder"
     )
 
     Surface(
         color = containerBg,
-        shape = CircleShape,
+        shape = RoundedCornerShape(14.dp),
         border = BorderStroke(0.5.dp, borderColor),
         modifier = modifier
-            .height(48.dp)
-            .bouncyClickable(pressedScale = 0.92f, onClick = onClick)
+            .height(44.dp)
+            .bouncyClickable(pressedScale = 0.94f, onClick = onClick)
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
